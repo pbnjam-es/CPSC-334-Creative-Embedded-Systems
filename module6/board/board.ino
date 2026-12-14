@@ -1,0 +1,177 @@
+// New Haven transit music board: ESP32-S3 firmware.
+// LEDs: one data pin per strip (see pixel_map.h). Pixel tag W6 = strip W, index 5.
+// Inputs: 19 touch pads (12 on the MPR121, 7 on ESP32 touch pins) + rotary encoder.
+// Talks to the Pi over Wi-Fi (UDP, plain-text lines), or over USB serial with the same lines.
+//
+// Pi -> ESP32 (one command per line):
+//   P <strip> <pixel> <r> <g> <b>   set one pixel (pixel is 1-based, like the CSV tags)
+//   S                               show (push the frame to the LEDs)
+//   C                               clear all pixels
+//   B <0-255>                       global brightness
+// ESP32 -> Pi:
+//   T <pad>        pad touched   (pad = 0..18, the order listed at the bottom of pixel_map.h)
+//   E <+1|-1>      encoder turned one click
+//   K              encoder button pressed
+//
+// Libraries: FastLED, Adafruit_MPR121 (Arduino Library Manager).
+
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <Wire.h>
+#include <FastLED.h>
+#include <Adafruit_MPR121.h>
+#include "pixel_map.h"
+
+// ---------- edit these ----------
+const char* WIFI_SSID = "your-network";
+const char* WIFI_PASS = "your-password";
+const uint16_t UDP_PORT = 4210;  // ESP32 listens here; replies go to whoever last sent a command
+
+// LED data pins: non-touch GPIOs on most ESP32-S3 dev boards. Check your board's pinout.
+#define PIN_HUB 15
+#define PIN_W   16
+#define PIN_G   17
+#define PIN_E   18
+#define PIN_S   21
+#define PIN_R   38
+#define I2C_SDA 39
+#define I2C_SCL 40
+#define ENC_A   11
+#define ENC_B   12
+#define ENC_BTN 13
+// ESP32 touch pins for pads 12..18 (the 7 pads that don't fit on the MPR121)
+const uint8_t ESP_TOUCH_PINS[7] = {1, 2, 3, 4, 5, 6, 7};
+#define MAX_MILLIAMPS 2500   // match your supply (2 A supply -> ~1800)
+// --------------------------------
+
+CRGB ledsHUB[STRIP_HUB_LEN], ledsW[STRIP_W_LEN], ledsG[STRIP_G_LEN],
+     ledsE[STRIP_E_LEN], ledsS[STRIP_S_LEN], ledsR[STRIP_R_LEN];
+
+CRGB* stripArray(char s, int& len) {
+  switch (s) {
+    case 'H': len = STRIP_HUB_LEN; return ledsHUB;
+    case 'W': len = STRIP_W_LEN;   return ledsW;
+    case 'G': len = STRIP_G_LEN;   return ledsG;
+    case 'E': len = STRIP_E_LEN;   return ledsE;
+    case 'S': len = STRIP_S_LEN;   return ledsS;
+    case 'R': len = STRIP_R_LEN;   return ledsR;
+  }
+  len = 0; return nullptr;
+}
+
+// The core conversion: tag (strip letter + 1-based pixel number) -> physical LED.
+void setPixel(char strip, int pixel, CRGB c) {
+  int len; CRGB* a = stripArray(strip, len);
+  if (a && pixel >= 1 && pixel <= len) a[pixel - 1] = c;
+}
+
+WiFiUDP udp;
+IPAddress piIP; uint16_t piPort = 0;
+Adafruit_MPR121 cap;
+uint16_t lastCap = 0;
+bool espTouched[7] = {false};
+uint32_t espBase[7];
+
+void send(const String& msg) {
+  Serial.println(msg);
+  if (piPort) { udp.beginPacket(piIP, piPort); udp.print(msg); udp.endPacket(); }
+}
+
+void handleLine(String line) {
+  line.trim();
+  if (!line.length()) return;
+  char cmd = line[0];
+  if (cmd == 'P') {
+    char strip; int pixel, r, g, b;
+    // "P W 6 255 0 0"  (the Green's strip letter is H)
+    if (sscanf(line.c_str(), "P %c %d %d %d %d", &strip, &pixel, &r, &g, &b) == 5)
+      setPixel(strip, pixel, CRGB(r, g, b));
+  } else if (cmd == 'S') {
+    FastLED.show();
+  } else if (cmd == 'C') {
+    FastLED.clear();
+  } else if (cmd == 'B') {
+    FastLED.setBrightness(constrain(line.substring(1).toInt(), 0, 255));
+  }
+}
+
+// ---- encoder (simple quadrature decode in loop; fine for a hand-turned knob) ----
+int encLast = 0, encAcc = 0;
+bool btnLast = true;
+void pollEncoder() {
+  int a = digitalRead(ENC_A), b = digitalRead(ENC_B);
+  int state = (a << 1) | b;
+  static const int8_t table[16] = {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0};
+  encAcc += table[(encLast << 2) | state];
+  encLast = state;
+  if (encAcc >= 4) { send("E +1"); encAcc = 0; }
+  if (encAcc <= -4) { send("E -1"); encAcc = 0; }
+  bool btn = digitalRead(ENC_BTN);
+  if (!btn && btnLast) send("K");
+  btnLast = btn;
+}
+
+// ---- touch ----
+void pollTouch() {
+  uint16_t now = cap.touched();
+  for (int i = 0; i < 12; i++)
+    if ((now & (1 << i)) && !(lastCap & (1 << i))) send("T " + String(i));
+  lastCap = now;
+  for (int i = 0; i < 7; i++) {
+    // ESP32-S3 touch readings RISE when touched; threshold = 1.5 x idle baseline (tune at the demo)
+    bool t = touchRead(ESP_TOUCH_PINS[i]) > espBase[i] * 3 / 2;
+    if (t && !espTouched[i]) send("T " + String(12 + i));
+    espTouched[i] = t;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  FastLED.addLeds<WS2811, PIN_HUB, RGB>(ledsHUB, STRIP_HUB_LEN);
+  FastLED.addLeds<WS2811, PIN_W,   RGB>(ledsW,   STRIP_W_LEN);
+  FastLED.addLeds<WS2811, PIN_G,   RGB>(ledsG,   STRIP_G_LEN);
+  FastLED.addLeds<WS2811, PIN_E,   RGB>(ledsE,   STRIP_E_LEN);
+  FastLED.addLeds<WS2811, PIN_S,   RGB>(ledsS,   STRIP_S_LEN);
+  FastLED.addLeds<WS2811, PIN_R,   RGB>(ledsR,   STRIP_R_LEN);
+  FastLED.setMaxPowerInVoltsAndMilliamps(5, MAX_MILLIAMPS);
+  FastLED.setBrightness(120);
+
+  // Startup test: light each strip in turn so you can check wiring and colour order.
+  CRGB test[] = {CRGB::White, CRGB::Red, CRGB::Yellow, CRGB::Blue, CRGB::Magenta, CRGB::Green};
+  const char order[] = {'H', 'W', 'G', 'E', 'S', 'R'};
+  for (int s = 0; s < 6; s++) {
+    int len; CRGB* a = stripArray(order[s], len);
+    for (int i = 0; i < len; i++) { a[i] = test[s]; FastLED.show(); delay(15); }
+  }
+  delay(500); FastLED.clear(); FastLED.show();
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  if (!cap.begin(0x5A)) Serial.println("MPR121 not found - check wiring");
+  for (int i = 0; i < 7; i++) espBase[i] = touchRead(ESP_TOUCH_PINS[i]);
+  pinMode(ENC_A, INPUT_PULLUP); pinMode(ENC_B, INPUT_PULLUP); pinMode(ENC_BTN, INPUT_PULLUP);
+  encLast = (digitalRead(ENC_A) << 1) | digitalRead(ENC_B);
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+  if (WiFi.status() == WL_CONNECTED) {
+    udp.begin(UDP_PORT);
+    Serial.print("Wi-Fi OK, IP "); Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("No Wi-Fi: using USB serial only");
+  }
+}
+
+void loop() {
+  int n = udp.parsePacket();
+  if (n) {
+    piIP = udp.remoteIP(); piPort = udp.remotePort();
+    char buf[512]; int len = udp.read(buf, sizeof(buf) - 1); buf[len] = 0;
+    String all(buf); int start = 0;
+    for (int i = 0; i <= all.length(); i++)
+      if (i == all.length() || all[i] == '\n') { handleLine(all.substring(start, i)); start = i + 1; }
+  }
+  while (Serial.available()) handleLine(Serial.readStringUntil('\n'));
+  pollEncoder();
+  static uint32_t lastTouch = 0;
+  if (millis() - lastTouch > 20) { pollTouch(); lastTouch = millis(); }
+}
