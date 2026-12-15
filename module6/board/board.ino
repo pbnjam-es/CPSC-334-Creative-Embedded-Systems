@@ -41,7 +41,8 @@ const uint16_t UDP_PORT = 4210;  // ESP32 listens here; replies go to whoever la
 #define ENC_BTN 13
 // ESP32 touch pins for pads 12..18 (the 7 pads that don't fit on the MPR121)
 const uint8_t ESP_TOUCH_PINS[7] = {1, 2, 3, 4, 5, 6, 7};
-#define MAX_MILLIAMPS 2500   // match your supply (2 A supply -> ~1800)
+#define MAX_MILLIAMPS 1500   // breadboard + jumper wires: keep it modest
+#define USE_WIFI 0           // 1 = also listen on Wi-Fi (UDP). The Pi uses the USB cable.
 // --------------------------------
 
 CRGB ledsHUB[STRIP_HUB_LEN], ledsW[STRIP_W_LEN], ledsG[STRIP_G_LEN],
@@ -91,7 +92,7 @@ void handleLine(String line) {
   } else if (cmd == 'C') {
     FastLED.clear();
   } else if (cmd == 'B') {
-    FastLED.setBrightness(constrain(line.substring(1).toInt(), 0, 255));
+    FastLED.setBrightness(constrain((int)line.substring(1).toInt(), 0, 255));
   }
 }
 
@@ -126,7 +127,8 @@ void pollTouch() {
 }
 
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(230400);   // must match BAUD in bridge.py
+  Serial.setTimeout(20);
   FastLED.addLeds<WS2811, PIN_HUB, RGB>(ledsHUB, STRIP_HUB_LEN);
   FastLED.addLeds<WS2811, PIN_W,   RGB>(ledsW,   STRIP_W_LEN);
   FastLED.addLeds<WS2811, PIN_G,   RGB>(ledsG,   STRIP_G_LEN);
@@ -151,6 +153,7 @@ void setup() {
   pinMode(ENC_A, INPUT_PULLUP); pinMode(ENC_B, INPUT_PULLUP); pinMode(ENC_BTN, INPUT_PULLUP);
   encLast = (digitalRead(ENC_A) << 1) | digitalRead(ENC_B);
 
+  if (!USE_WIFI) { Serial.println("ready (USB serial)"); return; }
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
   if (WiFi.status() == WL_CONNECTED) {
@@ -162,7 +165,7 @@ void setup() {
 }
 
 void loop() {
-  int n = udp.parsePacket();
+  int n = USE_WIFI ? udp.parsePacket() : 0;
   if (n) {
     piIP = udp.remoteIP(); piPort = udp.remotePort();
     char buf[512]; int len = udp.read(buf, sizeof(buf) - 1); buf[len] = 0;
