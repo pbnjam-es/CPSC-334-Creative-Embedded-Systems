@@ -19,7 +19,7 @@
 #include <WiFiUdp.h>
 #include <Wire.h>
 #include <FastLED.h>
-#include <Adafruit_MPR121.h>
+#include "mpr.h"   // our MPR121 driver (the Adafruit library loses the bus on pins 39/40)
 #include "pixel_map.h"
 
 // ---------- edit these ----------
@@ -34,13 +34,27 @@ const uint16_t UDP_PORT = 4210;  // ESP32 listens here; replies go to whoever la
 #define PIN_E   18
 #define PIN_S   21
 #define PIN_R   38
+// USE_MPR 1 = 19 pads: P0-P11 on the MPR121 (I2C 39/40), P12-P18 on ESP32 touch GPIO 1-7, encoder 11/12/13.
+// USE_MPR 0 = backup without the MPR121: 14 pads, all on ESP32 touch GPIO 1-14, encoder moves to 39/40/41.
+#define USE_MPR 1
 #define I2C_SDA 39
 #define I2C_SCL 40
+#if USE_MPR
 #define ENC_A   11
 #define ENC_B   12
 #define ENC_BTN 13
-// ESP32 touch pins for pads 12..18 (the 7 pads that don't fit on the MPR121)
-const uint8_t ESP_TOUCH_PINS[7] = {1, 2, 3, 4, 5, 6, 7};
+const uint8_t TOUCH_GPIO[] = {1, 2, 3, 4, 5, 6, 7};
+const uint8_t TOUCH_PAD[]  = {12, 13, 14, 15, 16, 17, 18};
+#else
+#define ENC_A   39
+#define ENC_B   40
+#define ENC_BTN 41
+// GPIO 1-7 keep pads P12-P18 as wired. GPIO 8-14 take P0 Green, P1, P3, P4 (Whalley), P5, P7, P8 (Grand).
+// Not touchable in this mode: P2, P6, P9, P10, P11 (they still light and play their notes).
+const uint8_t TOUCH_GPIO[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+const uint8_t TOUCH_PAD[]  = {12, 13, 14, 15, 16, 17, 18, 0, 1, 3, 4, 5, 7, 8};
+#endif
+const int NT = sizeof(TOUCH_GPIO);
 #define MAX_MILLIAMPS 1500   // breadboard + jumper wires: keep it modest
 #define USE_WIFI 0           // 1 = also listen on Wi-Fi (UDP). The Pi uses the USB cable.
 // --------------------------------
@@ -61,17 +75,20 @@ CRGB* stripArray(char s, int& len) {
 }
 
 // The core conversion: tag (strip letter + 1-based pixel number) -> physical LED.
+// W21 (Solomon Crossing) and W22 are seated in each other's holes on the board: swap them in software.
+// If you move the two pixels back into their own holes, set this to 0.
+#define SWAP_W21_W22 1
 void setPixel(char strip, int pixel, CRGB c) {
+  if (SWAP_W21_W22 && strip == 'W' && (pixel == 21 || pixel == 22)) pixel = 43 - pixel;
   int len; CRGB* a = stripArray(strip, len);
   if (a && pixel >= 1 && pixel <= len) a[pixel - 1] = c;
 }
 
 WiFiUDP udp;
 IPAddress piIP; uint16_t piPort = 0;
-Adafruit_MPR121 cap;
 uint16_t lastCap = 0;
-bool espTouched[7] = {false};
-uint32_t espBase[7];
+bool espTouched[14] = {false};
+uint32_t espBase[14];
 
 void send(const String& msg) {
   Serial.println(msg);
@@ -113,15 +130,26 @@ void pollEncoder() {
 }
 
 // ---- touch ----
+bool haveMPR = false;
 void pollTouch() {
-  uint16_t now = cap.touched();
+  static uint32_t lastCheck = 0;
+  if (USE_MPR && millis() - lastCheck > 500) {          // MPR121 dropped off the bus? start it again
+    lastCheck = millis();
+    if (!haveMPR || mpr::filtered(0) < 0) { haveMPR = mpr::begin(); lastCap = 0; }
+  }
+  uint16_t now = haveMPR ? mpr::touched() : 0;
+  if (now == 0xFFFF) { haveMPR = false; now = 0; }
+  static uint32_t stuckSince = 0;            // a pad "touched" for 8 s straight = stale baseline (wire moved): relearn
+  if (now == 0) stuckSince = 0;
+  else if (!stuckSince) stuckSince = millis();
+  else if (millis() - stuckSince > 8000) { mpr::begin(); stuckSince = 0; lastCap = 0; now = 0; Serial.println("MPR121 re-learned idle levels"); }
   for (int i = 0; i < 12; i++)
     if ((now & (1 << i)) && !(lastCap & (1 << i))) send("T " + String(i));
   lastCap = now;
-  for (int i = 0; i < 7; i++) {
+  for (int i = 0; i < NT; i++) {
     // ESP32-S3 touch readings RISE when touched; threshold = 1.5 x idle baseline (tune at the demo)
-    bool t = touchRead(ESP_TOUCH_PINS[i]) > espBase[i] * 3 / 2;
-    if (t && !espTouched[i]) send("T " + String(12 + i));
+    bool t = touchRead(TOUCH_GPIO[i]) > espBase[i] * 3 / 2;
+    if (t && !espTouched[i]) send("T " + String(TOUCH_PAD[i]));
     espTouched[i] = t;
   }
 }
@@ -147,9 +175,17 @@ void setup() {
   }
   delay(500); FastLED.clear(); FastLED.show();
 
-  Wire.begin(I2C_SDA, I2C_SCL);
-  if (!cap.begin(0x5A)) Serial.println("MPR121 not found - check wiring");
-  for (int i = 0; i < 7; i++) espBase[i] = touchRead(ESP_TOUCH_PINS[i]);
+  if (USE_MPR) {
+    Wire.begin(I2C_SDA, I2C_SCL);
+    haveMPR = mpr::begin();
+    if (!haveMPR) Serial.println("MPR121 not found - check wiring");
+  }
+  for (int r = 0; r < 20; r++) for (int i = 0; i < NT; i++) { touchRead(TOUCH_GPIO[i]); delay(2); }  // settle
+  for (int i = 0; i < NT; i++) {           // idle value of each touch pin: keep hands off at boot
+    uint32_t sum = 0;
+    for (int k = 0; k < 8; k++) { sum += touchRead(TOUCH_GPIO[i]); delay(3); }
+    espBase[i] = sum / 8;
+  }
   pinMode(ENC_A, INPUT_PULLUP); pinMode(ENC_B, INPUT_PULLUP); pinMode(ENC_BTN, INPUT_PULLUP);
   encLast = (digitalRead(ENC_A) << 1) | digitalRead(ENC_B);
 

@@ -9,8 +9,9 @@ Same musical rules as the browser sim.
     python3 transit_music.py --port none      # no ESP32 (sound only)
     python3 transit_music.py --speed 6 --start 16:30
 
-Pads:  touch = select (plays its note), touch again = done.  Knob: turn = change the
-selected pad's note, press = mute the selected pad (or pause/resume if nothing is selected).
+Pads:  touch = the show pauses and you hear that pad's note; touch it again (or wait 5 s) = show resumes.
+Knob:  turn = change the selected pad's note (you hear each one); press = mute the selected pad
+       (press again = done), or pause/resume the show if nothing is selected.
 """
 import argparse, colorsys, glob, json, math, os, random, re, socket, struct, sys, termios, threading, time, tty
 
@@ -47,7 +48,10 @@ PAD_K = [next(k for k, l in enumerate(L) if l["tag"] == t) for t in D["padTags"]
 SCALE = [0, 2, 4, 7, 9]                 # major pentatonic
 CHORD = [0, 4, 7]
 KEYS, KN = [0, 7, 2, 9, 5], ["C", "G", "D", "A", "F"]
-OCT = [-12, 0, 0, -12]
+# Each route gets its own register and rhythm so the four lines are easy to tell apart.
+#        Whalley  Grand  East Chapel  Shelton
+OCT  = [0,       -12,   12,          0]        # middle / low / high / middle
+GRID = [0.5,     0.25,  1 / 6,       0.375]    # quarter notes / eighths / triplets / dotted eighths
 MAXI = 9
 INST = [{"soft": "square"}.get(r["inst"], r["inst"]) for r in D["routes"]]   # SynthDef names
 HAT = [(6500, .045, .06), (4200, .09, .045), (9000, .035, .05), (7500, .05, .05)]
@@ -99,8 +103,25 @@ def send_at(t, *msgs):
     sc.sendto(b, SC_ADDR)
 
 
-def note(inst, m, vel, t):
-    send_at(t, osc("/s_new", inst, -1, 0, 100, "freq", hz(m), "amp", vel))
+def note(inst, m, vel, t, pan=0.0):
+    send_at(t, osc("/s_new", inst, -1, 0, 100, "freq", hz(m), "amp", vel, "pan", pan))
+
+
+def pan_of(k):
+    """Stereo position from the stop's place on the map: west = left, east = right."""
+    return max(-0.8, min(0.8, (L[k]["x"] / D["board"]) * 1.6 - 0.8))
+
+
+def play_route_note(ri, m, vel, t, k):
+    """One note in the route's own style."""
+    p = pan_of(k)
+    inst = INST[ri]
+    vel *= random.uniform(0.85, 1.05)               # a little human variation
+    note(inst, m, vel, t, p)
+    if ri == 2:                                     # East Chapel: quiet octave sparkle after each bell
+        note(inst, m + 12 if m + 12 <= 96 else m, vel * 0.35, t + 0.18, p)   # capped so it never gets shrill
+    elif ri == 3:                                   # Shelton: quick double strike on the marimba
+        note(inst, m, vel * 0.55, t + 0.09, p)
 
 
 def pad_set(**kw):
@@ -141,13 +162,47 @@ def open_serial(path):
     return fd
 
 
+PORT_ARG = None
+resend_all = threading.Event()
+
+
+def drop_serial(why):
+    """ESP32 went away (cable bumped, reset): close the port; serial_reader reopens it."""
+    global ser_fd
+    with ser_lock:
+        if ser_fd is not None:
+            print(f"!! ESP32 connection lost ({why}); reconnecting...")
+            try:
+                os.close(ser_fd)
+            except OSError:
+                pass
+            ser_fd = None
+
+
 def serial_reader():
+    """Reads touches/knob from the ESP32. Reconnects by itself if the USB link drops."""
+    global ser_fd
     buf = b""
     while True:
+        if ser_fd is None:
+            port = PORT_ARG or find_port()
+            if port:
+                try:
+                    fd = open_serial(port)
+                    with ser_lock:
+                        ser_fd = fd
+                    buf = b""
+                    print("ESP32 reconnected on", port)
+                    time.sleep(0.5)
+                    resend_all.set()          # LED writer: send every pixel again
+                except OSError:
+                    pass
+            if ser_fd is None:
+                time.sleep(1); continue
         try:
             c = os.read(ser_fd, 512)
-        except OSError:
-            print("!! ESP32 disconnected"); return
+        except (OSError, TypeError):
+            drop_serial("read"); continue
         if not c:
             time.sleep(0.01); continue
         buf += c
@@ -165,9 +220,12 @@ def ser_send(text):
     if ser_fd is None or not text:
         return
     data = text.encode()
-    with ser_lock:
-        while data:
-            data = data[os.write(ser_fd, data):]
+    try:
+        with ser_lock:
+            while data and ser_fd is not None:
+                data = data[os.write(ser_fd, data):]
+    except OSError:
+        drop_serial("write")
 
 # ---------------------------------------------------------------- state
 h, m = map(int, ARGS.start.split(":"))
@@ -191,8 +249,8 @@ def hit(ri, k):
     idx = P.get(k)
     if idx is None:
         flash[k] = time.time(); return
-    t = grid(0.25)
-    note(INST[ri], midi_of(ri, idx), 0.9, t)
+    t = grid(GRID[ri])
+    play_route_note(ri, midi_of(ri, idx), 0.9, t, k)
     flash[k] = t
 
 
@@ -243,14 +301,28 @@ def preview():
         return
     ri = r_of(k)
     t = time.time() + 0.02
-    note(INST[ri], midi_of(ri, P[k]), 0.8, t)
+    play_route_note(ri, midi_of(ri, P[k]), 0.8, t, k)
     flash[k] = t
 
 
+EDIT_TIMEOUT = 5.0   # seconds of no touching/turning before the show resumes by itself
+
+
+def end_edit(why):
+    k = S["sel"]
+    S["sel"] = None
+    if k is not None:
+        note_name = "muted" if P.get(k) is None else f"note {P[k]}"
+        print(f"   done editing {L[k]['name']} ({note_name}) -> {why}, show resumes")
+
+
 def select(k):
+    """Tap a pad: the show pauses and you hear the pad's note. Tap it again (or wait) to resume."""
     S["lastEdit"] = time.time()
     if S["sel"] == k:
-        S["sel"] = None; return
+        end_edit("tapped again"); return
+    if S["sel"] is None:
+        print("   show paused for editing")
     S["sel"] = k
     if P.get(k) is None:
         P[k] = 4
@@ -271,7 +343,7 @@ def nudge(d):
 
 def press():
     if S["sel"] is not None and P.get(S["sel"]) is None:
-        S["sel"] = None                       # already muted: press again = done
+        end_edit("knob pressed")              # already muted: press again = done
     elif S["sel"] is not None:
         P[S["sel"]] = None
         S["lastEdit"] = time.time()
@@ -328,8 +400,9 @@ def led_writer():
     sent, full = {}, 0
     while True:
         t0 = time.time()
-        if t0 - full > 2:          # resend everything every 2 s (covers an ESP32 reset or a dropped line)
+        if t0 - full > 2 or resend_all.is_set():   # resend everything every 2 s, and right after a reconnect
             sent, full = {}, t0
+            resend_all.clear()
         with want_lock:
             snap = dict(want)
         lines = []
@@ -417,21 +490,20 @@ def led_frame(now):
 
     with want_lock:
         want.update(out)
-    pad_set(amp=(0.05 + 0.06 * near) if S["playing"] else 0.0)
+    pad_set(amp=(0.05 + 0.06 * near) if (S["playing"] and S["sel"] is None) else 0.0)   # drone fades while editing
     return buses
 
 # ---------------------------------------------------------------- main
 def main():
-    global ser_fd
-    port = None if ARGS.port == "none" else (ARGS.port or find_port())
-    if port:
-        ser_fd = open_serial(port)
-        threading.Thread(target=serial_reader, daemon=True).start()
-        time.sleep(0.3); ser_send("C\nS\n")
-        threading.Thread(target=led_writer, daemon=True).start()
-        print("ESP32 on", port)
+    global PORT_ARG
+    if ARGS.port == "none":
+        print("no ESP32 (--port none): sound only")
     else:
-        print("no ESP32 found: sound only")
+        PORT_ARG = ARGS.port
+        threading.Thread(target=serial_reader, daemon=True).start()   # finds/opens the port, reconnects if lost
+        threading.Thread(target=led_writer, daemon=True).start()
+        if not (PORT_ARG or find_port()):
+            print("no ESP32 found yet: will connect when it is plugged in")
     if not ARGS.no_wait:
         print("waiting for SuperCollider (sounds.scd)...")
         while not os.path.exists("/tmp/sounds_ready"):
@@ -443,7 +515,7 @@ def main():
         now = time.time()
         dt = min(0.1, now - last); last = now
         handle_input()
-        if S["playing"]:
+        if S["playing"] and S["sel"] is None:      # paused while a pad is being edited
             nt = S["simT"] + dt * ARGS.speed
             if nt >= 1440:
                 nt -= 1440; S["keyI"] = 0; set_pad_chord()
@@ -452,8 +524,8 @@ def main():
             S["simT"] = nt
         for item in [p for p in pending if p[0] <= now]:
             pending.remove(item); item[1]()
-        if S["sel"] is not None and now - S["lastEdit"] > 3:
-            S["sel"] = None
+        if S["sel"] is not None and now - S["lastEdit"] > EDIT_TIMEOUT:
+            end_edit(f"{EDIT_TIMEOUT:.0f} s idle")
         if now - last_led_t >= 1 / FPS:
             last_led_t = now
             buses = led_frame(now)
