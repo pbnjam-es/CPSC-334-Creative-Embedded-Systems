@@ -1,5 +1,5 @@
 # Raspberry Pi IP
 
-Last updated: 2026-11-21 01:25:15 EST
+Last updated: 2026-12-14 11:17:26 EST
 
-IP: 10.66.39.179
+IP: 10.66.187.160
